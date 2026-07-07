@@ -39,9 +39,22 @@ class CANProtocolBase:
     def __exit__(self, *_):
         self.close()
 
-    def send(self, _id: int, _data: list, _is_ext_frame: bool = True, _is_fd: bool = False) -> bool:
+    def send(
+        self,
+        _id: int,
+        _data: list,
+        _is_ext_frame: bool = True,
+        _is_fd: bool = False,
+        _brs: bool = False,
+    ) -> bool:
         """发送 CAN 帧（扩展帧）。"""
-        return self.transmitter._send_can_data(_id, _data, is_ext_frame=_is_ext_frame, is_fd=_is_fd)
+        return self.transmitter._send_can_data(
+            _id,
+            _data,
+            is_ext_frame=_is_ext_frame,
+            is_fd=_is_fd,
+            brs=1 if _brs else 0,
+        )
 
     def receive(self, _is_ext_frame: bool = True, _is_fd: bool = False, timeout: float = 0) -> Tuple[Optional[int], Optional[list]]:
         """接收 CAN 帧，返回 (arbitration_id, data) 或 (None, None)。"""

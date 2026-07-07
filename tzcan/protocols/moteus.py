@@ -927,6 +927,7 @@ class MoteusController(CANProtocolBase):
             list(command.data),
             _is_ext_frame=command.is_extended_id,
             _is_fd=command.is_fd,
+            _brs=command.bitrate_switch,
         )
 
     def send_query(self, query_override: Optional[QueryResolution] = None) -> bool:
