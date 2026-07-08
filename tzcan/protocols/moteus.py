@@ -683,6 +683,7 @@ class MoteusController(CANProtocolBase):
         servo_id: int = 1,
         source_id: int = 0,
         can_prefix: int = 0,
+        bitrate_switch: bool = True,
         query_resolution: Optional[QueryResolution] = None,
         position_resolution: Optional[PositionResolution] = None,
         current_resolution: Optional[CurrentResolution] = None,
@@ -691,6 +692,7 @@ class MoteusController(CANProtocolBase):
         self.servo_id = int(servo_id)
         self.source_id = int(source_id)
         self.can_prefix = int(can_prefix)
+        self.bitrate_switch = bool(bitrate_switch)
         self.query_resolution = query_resolution or QueryResolution()
         self.position_resolution = position_resolution or PositionResolution()
         self.current_resolution = current_resolution or CurrentResolution()
@@ -795,6 +797,7 @@ class MoteusController(CANProtocolBase):
             arbitration_id=arbitration_id,
             data=payload,
             is_extended_id=arbitration_id > 0x7FF,
+            bitrate_switch=self.bitrate_switch,
         )
 
     def make_query(self, query_override: Optional[QueryResolution] = None) -> MoteusCommand:
