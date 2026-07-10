@@ -7,11 +7,11 @@
 | 操作系统 | `backend` 参数 | 驱动原理 | FD 支持 |
 |---|---|---|---|
 | Linux / WSL | `socketcan` | 内核将 USB 设备枚举为网络接口（`can0`、`can1` …），需 `ip link` 配置波特率 | ✓ |
-| Windows | `candle` | Candle 协议 USB 驱动，波特率由 `init_can_device` 直接下发 | ✓ |
+| Windows | `candle` | 基于 `candle-api==0.0.9` 的自研 `TZCandleBus`，波特率由 `init_can_device` 直接下发 | ✓ |
 | Windows / Linux | `gs_usb` | GS\_USB 协议驱动（兼容 CANable 等），CAN 2.0 only | ✗ |
 
 同一块硬件在 Linux 上用 `backend="socketcan"`，在 Windows 上用 `backend="candle"`。
-多路设备（如双通道 TZCAN）在 candle 模式下共享一个 `can.Bus` 对象；在 socketcan 模式下每路独立为一个网络接口。
+多路设备（如双通道 TZCAN）在 candle 模式下共享一个 `TZCandleBus` 对象（每物理通道一个接收线程汇入同一队列）；在 socketcan 模式下每路独立为一个网络接口。
 
 ## 文档
 
@@ -126,6 +126,7 @@ python  gui/main_gui.py          # Windows
 │   ├── devices
 │   │   ├── base.py         # CANMessageTransmitter 抽象基类 + 注册表（open / choose_can_device）
 │   │   ├── tzusb2can.py    # TZUSB2CANTransmitter：python-can 后端（socketcan / candle / gs_usb）
+│   │   ├── candle_bus.py   # TZCandleBus：candle_api 0.0.9 的多通道 BusABC 实现（Windows candle 后端）
 │   │   └── tzethcan.py     # TZETHCANTransmitter：UDP 配置 + Cannelloni 数据面
 │   └── protocols
 │       ├── base.py         # CANProtocolBase（别名 TZCanInterface）：send/receive/receiveFD 适配层

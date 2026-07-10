@@ -197,33 +197,17 @@ class TZUSB2CANTransmitter(CANMessageTransmitter):
 
         mapping = defaultdict(list)
         try:
-            # 尝试检测
-            configs = can.detect_available_configs("candle")
-            for cfg in configs:
-                ch = getattr(cfg, "channel", None)
-                if not ch or ":" not in ch:
-                    continue
-                sn, idx = ch.split(":")
-                mapping[sn].append(int(idx))
-            for sn in mapping:
-                mapping[sn] = sorted(mapping[sn])
+            import candle_api as api
+            for dev in api.list_device():
+                sn = dev.serial_number
+                count = 0
+                try: count = len(dev)
+                except: count = 1
+
+                if count > 0:
+                    mapping[sn] = list(range(count))
         except Exception:
             pass
-
-        # Fallback: 直接使用 candle_api (如果上述检测为空或失败)
-        if not mapping:
-            try:
-                import candle_api as api
-                for dev in api.list_device():
-                    sn = dev.serial_number
-                    count = 0
-                    try: count = len(dev)
-                    except: count = 1
-
-                    if count > 0:
-                        mapping[sn] = list(range(count))
-            except Exception:
-                pass
 
         TZUSB2CANTransmitter._cached_candle_mapping = mapping
         return mapping
@@ -401,8 +385,9 @@ class TZUSB2CANTransmitter(CANMessageTransmitter):
                         "termination": None
                     }
 
+                from .candle_bus import TZCandleBus
+
                 kwargs_bus = dict(
-                    interface='candle',
                     channel=dev_channels,
                     serial_number=sn,
                     fd=fd,
@@ -413,7 +398,7 @@ class TZUSB2CANTransmitter(CANMessageTransmitter):
                     channel_configs=dev_channel_configs
                 )
 
-                shared_bus = can.Bus(**kwargs_bus)
+                shared_bus = TZCandleBus(**kwargs_bus)
                 sn_to_bus[sn] = shared_bus
 
                 print(f"✅ 已初始化设备 {sn} (包含通道 {dev_channels})")
