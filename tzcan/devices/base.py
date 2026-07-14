@@ -1,6 +1,10 @@
 """CANMessageTransmitter: CAN/CAN FD 设备抽象基类（设备注册表插件化）"""
+import atexit
+import os
 from abc import ABC, abstractmethod
 from typing import Dict, List, Optional, Tuple
+
+from ..diagnostics import DiagnosticsHub, make_instrumented
 
 
 class CANMessageTransmitter(ABC):
@@ -55,7 +59,7 @@ class CANMessageTransmitter(ABC):
         return device_cls
 
     @classmethod
-    def open(cls, device="TZUSB2CAN", **kwargs):
+    def open(cls, device="TZUSB2CAN", diagnostics=None, **kwargs):
         """选择设备并初始化，一步完成。
 
         等价于::
@@ -84,6 +88,32 @@ class CANMessageTransmitter(ABC):
         """
         device_cls = cls.choose_can_device(device)
         m_dev, ch0, ch1 = device_cls.init_can_device(**kwargs)
+
+        env_enabled = os.getenv("TZCAN_DIAG") == "1"
+        enable_diag = env_enabled if diagnostics is None else bool(diagnostics)
+        if enable_diag:
+            hub = DiagnosticsHub.from_mdev(m_dev, kwargs)
+            device_cls = make_instrumented(device_cls, hub)
+            m_dev["diagnostics"] = hub
+
+            if env_enabled and not m_dev.get("_diagnostics_atexit_registered"):
+                def _print_snapshot_summary():
+                    diag = m_dev.get("diagnostics")
+                    if not diag:
+                        return
+                    try:
+                        snap = diag.snapshot()
+                    except Exception:
+                        return
+                    print(snap.summary_text())
+                    for finding in snap.findings:
+                        if finding.hint:
+                            print(f"[{finding.severity.value}] {finding.message} - {finding.hint}")
+                        else:
+                            print(f"[{finding.severity.value}] {finding.message}")
+
+                atexit.register(_print_snapshot_summary)
+                m_dev["_diagnostics_atexit_registered"] = True
         return device_cls, m_dev, ch0, ch1
 
     @abstractmethod

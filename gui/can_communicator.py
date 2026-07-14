@@ -56,6 +56,7 @@ class CANCommunicator:
         on_message_received: Optional[Callable[[can.Message], None]] = None,
         on_status_changed: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_message_batch_received: Optional[Callable[[List[can.Message]], None]] = None,
+        diagnostic_hub: Optional[Any] = None,
     ):
         ensure_python_can()
         self.os_type = platform.system().lower()
@@ -63,6 +64,7 @@ class CANCommunicator:
         self.on_message_received = on_message_received
         self.on_status_changed = on_status_changed
         self.on_message_batch_received = on_message_batch_received
+        self.diagnostic_hub = diagnostic_hub
 
         try:
             self.transmitter_class = CANMessageTransmitter.choose_can_device("TZUSB2CAN")
@@ -322,6 +324,19 @@ class CANCommunicator:
         )
         bus.send(msg)
         self.stats['tx_count'] += 1
+        if self.diagnostic_hub is not None:
+            try:
+                self.diagnostic_hub.on_tx(
+                    target_ch,
+                    arbitration_id=arbitration_id,
+                    data_len=len(data),
+                    is_fd=bool(is_fd),
+                    brs=bool(brs),
+                    is_extended=bool(is_extended_id),
+                    ok=True,
+                )
+            except Exception:
+                pass
         
         if target_ch in self.channel_stats:
             self.channel_stats[target_ch]['tx_count'] += 1
@@ -403,6 +418,11 @@ class CANCommunicator:
             frequency = max(1.0, theoretical_max_fps)
 
         period = 1.0 / float(frequency)
+        if self.diagnostic_hub is not None:
+            try:
+                self.diagnostic_hub.note_periodic_target(target_ch, frequency)
+            except Exception:
+                pass
         
         # 决策：使用 python-can 的任务还是自定义优化线程
         # 关于多进程 (Multiprocessing) 的说明：
@@ -728,6 +748,19 @@ class CANCommunicator:
             # --- 快速统计更新 ---
             stats['tx_count'] += 1
             my_ch_stats['tx_count'] += 1
+            if self.diagnostic_hub is not None:
+                try:
+                    self.diagnostic_hub.on_tx(
+                        target_ch,
+                        arbitration_id=msg.arbitration_id,
+                        data_len=dl,
+                        is_fd=fd,
+                        brs=brs,
+                        is_extended=is_ext,
+                        ok=True,
+                    )
+                except Exception:
+                    pass
 
             self.bus_busy_time_accum += frame_time
             if target_ch in bus_busy_time_accum_map:
@@ -867,6 +900,11 @@ class CANCommunicator:
                     self.stats['rx_count'] += 1
                     if current_ch in self.channel_stats:
                         self.channel_stats[current_ch]['rx_count'] += 1
+                    if self.diagnostic_hub is not None:
+                        try:
+                            self.diagnostic_hub.on_rx_message(current_ch, msg, ok=True)
+                        except Exception:
+                            pass
                     
                     # Set UI channel name
                     try:
@@ -1013,6 +1051,11 @@ class CANCommunicator:
                     self.bus_busy_time_accum_map[ch] = 0.0
                     
                 self.stats['channels'] = self.channel_stats.copy()
+                if self.diagnostic_hub is not None:
+                    try:
+                        self.diagnostic_hub.ingest_gui_status(self.stats.copy())
+                    except Exception:
+                        pass
 
                 self.last_rx_count = rx_now
                 self.last_tx_count = tx_now
