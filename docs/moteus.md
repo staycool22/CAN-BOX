@@ -417,6 +417,131 @@ servo_id, result = ctrl.set_current(
 )
 ```
 
+### 诊断流接口
+
+诊断流是 moteus 官方提供的一条基于 CAN-FD 的“文本命令通道”。
+
+适合：
+
+- 读取配置：`conf get ...`
+- 修改配置：`conf set ...`
+- 调试/标定阶段下发 PID 常数
+
+不适合：
+
+- 高频实时闭环控制
+- 在控制循环里持续高频修改 `kp/kd`
+
+如果只是想在运行时调整控制刚度或阻尼，仍建议优先使用：
+
+- `set_position(..., kp_scale=...)`
+- `set_position(..., kd_scale=...)`
+
+#### `make_diagnostic_write(data, channel=1)`
+
+构造一条诊断流写入命令，不发送。
+
+#### `make_diagnostic_read(max_length=48, channel=1)`
+
+构造一条诊断流轮询命令，不发送。
+
+#### `diagnostic_write(data, channel=1)`
+
+发送一段诊断流数据。
+
+#### `diagnostic_read(max_length=48, channel=1, timeout=0.1)`
+
+轮询并读取一段诊断流返回数据。
+
+返回：
+
+- `(servo_id, data)`
+
+其中 `data` 为 `bytes`。
+
+#### `DiagnosticStream`
+
+同步诊断流封装，提供更接近官方 `Stream` 的命令式接口。
+
+常用方法：
+
+- `write_message(...)`
+- `readline()`
+- `command(...)`
+- `flush_read()`
+- `stop_telemetry()`
+
+示例：读取位置环 `kp`
+
+```python
+from tzcan.protocols.moteus import DiagnosticStream
+
+stream = DiagnosticStream(ctrl, channel=1)
+stream.stop_telemetry()
+kp = stream.command(b"conf get servo.pid_position.kp", allow_any_response=True)
+print(kp.decode("utf8").strip())
+```
+
+#### `get_config(path, ...)`
+
+读取单个配置项，返回字符串。
+
+示例：
+
+```python
+kp = ctrl.get_config("servo.pid_position.kp", stop_telemetry=True)
+print(kp)
+```
+
+#### `set_config(path, value, ...)`
+
+写入单个配置项。
+
+示例：
+
+```python
+ctrl.set_config("servo.pid_position.kp", 4.0, stop_telemetry=True)
+```
+
+#### `set_pid_position(kp=None, ki=None, kd=None, ilimit=None, ...)`
+
+通过诊断流批量修改：
+
+- `servo.pid_position.kp`
+- `servo.pid_position.ki`
+- `servo.pid_position.kd`
+- `servo.pid_position.ilimit`
+
+示例：
+
+```python
+ctrl.set_pid_position(
+    kp=4.0,
+    ki=0.0,
+    kd=0.1,
+    ilimit=0.5,
+    stop_telemetry=True,
+)
+```
+
+#### `set_pid_dq(kp=None, ki=None, kd=None, ...)`
+
+通过诊断流批量修改：
+
+- `servo.pid_dq.kp`
+- `servo.pid_dq.ki`
+- `servo.pid_dq.kd`
+
+示例：
+
+```python
+ctrl.set_pid_dq(
+    kp=0.05,
+    ki=30.0,
+    stop_telemetry=True,
+)
+```
+
 ## 回包解析接口
 
 ### `parse_frame(data)`
