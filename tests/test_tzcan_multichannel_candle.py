@@ -1,8 +1,8 @@
 """多通道 CAN 测试（candle）：同时监听多个通道，定时在指定通道发送
 
-适用后端：candle（Windows，需 python-can-candle）
+适用后端：candle（Windows，需 candle-api）
 
-candle 多通道设计：同一物理设备的所有通道共享同一个 can.Bus 对象。
+candle 多通道设计：同一物理设备的所有通道共享同一个 TZCandleBus 对象。
 若多个线程同时调用 bus.recv()，每条消息只会被其中一个线程取走，
 导致通道间消息互相"偷走"。因此必须用单 dispatcher 线程读取后按
 msg.channel 派发到各通道的独立队列，消费线程从队列取消息。

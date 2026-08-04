@@ -176,8 +176,10 @@ class HardwareManager:
                     pass
             device_handle = None
 
-        # 封装库失败后回退到 python-can 原生
+        # 封装库失败后回退到 python-can 原生（candle 为自研 TZCandleBus，无原生插件可回退）
         if not bus_map:
+            if config.backend == 'candle':
+                raise RuntimeError("candle 后端初始化失败（自研 TZCandleBus 无原生 python-can 回退路径）")
             print(f"INFO: 正在尝试使用 python-can 原生接口逐个打开通道: {config.channels}")
             try:
                 for ch in config.channels:

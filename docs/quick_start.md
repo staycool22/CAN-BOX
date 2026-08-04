@@ -7,7 +7,7 @@
 | backend | 适用系统 | 典型硬件/驱动前提 | CAN FD | 适合场景 |
 |---|---|---|---|---|
 | `socketcan` | Linux / WSL | 设备已被系统枚举为 `can0`、`can1` 等网络接口 | ✓ | Linux 原生或 WSL 下调试 TZCAN |
-| `candle` | Windows | 设备使用 Candle 协议驱动，Python 侧可用 `python-can-candle` | ✓ | Windows 上使用 TZCAN，且需要 CAN FD |
+| `candle` | Windows | 设备使用 Candle 协议驱动，Python 侧可用 `candle-api`（项目自研 `TZCandleBus` 封装） | ✓ | Windows 上使用 TZCAN，且需要 CAN FD |
 | `gs_usb` | Windows / Linux | 设备可通过 GS_USB 协议访问 | ✗ | 兼容模式，本文不展开 |
 
 同一块 TZCAN 硬件，通常：
@@ -29,7 +29,7 @@ pip install -r requirements.txt
 - `python-can==4.6.1`
 - `numpy`
 - `pyside6`
-- `python-can-candle==1.2.3`
+- `candle-api==0.0.9`
 
 如果你只做命令行收发验证，最少需要保证 `python-can` 已安装；使用 `candle` 时建议直接安装完整 `requirements.txt`。
 
@@ -140,7 +140,7 @@ python3 tests/new_test_tzcan_send.py    --mode fd --iface can0 --fd-arb 500k --f
 
 - 适用系统：Windows
 - 系统前提：设备在 Windows 下使用 Candle 协议驱动
-- Python 依赖：`python-can`、`python-can-candle`
+- Python 依赖：`python-can`、`candle-api`
 - FD 支持：支持
 
 `candle` 模式下，波特率会在初始化时直接下发，不需要像 `socketcan` 一样先手动执行 `ip link`。
@@ -150,10 +150,10 @@ python3 tests/new_test_tzcan_send.py    --mode fd --iface can0 --fd-arb 500k --f
 如果你想先确认 Python 侧能看到 Candle 设备，可执行：
 
 ```bash
-python -c "import can; print(can.detect_available_configs('candle'))"
+python -c "import candle_api; print([(d.serial_number, len(d)) for d in candle_api.list_device()])"
 ```
 
-有返回列表通常说明驱动和 Python 插件已经通了。
+有返回列表通常说明驱动和 `candle-api` 已经通了。
 
 ### 5.3 快速验证
 
@@ -180,7 +180,7 @@ python tests/test_tzcan_send_win.py    --mode fd --backend candle --index 0 --fd
 
 - 接收端能打印 `RX ... BUS=CAN 2.0` 或 `RX ... BUS=CAN FD`
 - 发送端输出 `完成发送 ... 帧`
-- 如果 FD 模式失败，先确认当前后端确实是 `candle`，并且 `python-can-candle` 已安装
+- 如果 FD 模式失败，先确认当前后端确实是 `candle`，并且 `candle-api` 已安装
 
 ## 6. ETHCAN 快速开始
 
@@ -303,7 +303,7 @@ python3 tools/eth/ethcan_send.py --channels 0 --mode fd --dbit-baud-rate 2m --fd
 1. 先确认系统选对了 `backend`
 2. 再确认驱动是否正确安装，设备是否已被系统识别
 3. `socketcan` 先检查 `can0` 是否已经 `up`
-4. `candle` 先检查 `python-can-candle` 是否可导入
+4. `candle` 先检查 `candle_api` 是否可导入
 5. `ETHCAN` 先检查 `cannelloni` 是否已安装、`vcan` 是否已创建、远端 IP 是否可达
 6. 最后再跑本文档里的最小自检和发送/接收脚本
 

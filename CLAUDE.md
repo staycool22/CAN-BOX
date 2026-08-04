@@ -9,8 +9,7 @@ CAN-BOX (also called TZCAN) is a cross-platform CAN/CAN FD communication toolkit
 ## Environment Setup
 
 ```bash
-pip install -r requirements.txt          # python-can==4.6.1, numpy, pyside6
-pip install python-can-candle            # Windows FD support only
+pip install -r requirements.txt          # python-can==4.6.1, numpy, pyside6, candle-api
 ```
 
 **Linux SocketCAN interface setup** (required before using socketcan backend):
@@ -105,7 +104,7 @@ except ImportError:
 ### `TZUSB2CANTransmitter` Internals
 
 - **socketcan**: Opens `canX` interfaces directly; bitrate must be pre-configured via `ip link`.
-- **candle**: Supports multi-channel shared Bus. Detects devices via `can.detect_available_configs("candle")` or `candle_api`, groups by serial number, and creates one `can.Bus` per physical device (shared across channels).
+- **candle**: Supports multi-channel shared Bus. Detects devices via `candle_api.list_device()`, groups by serial number, and creates one `TZCandleBus` (`tzcan/devices/candle_bus.py`, a custom `can.BusABC` subclass over `candle-api==0.0.9`) per physical device (shared across channels). Each physical channel gets a dedicated reader thread feeding a shared `queue.Queue`; `recv()` just drains the queue.
 - **gs_usb**: CAN 2.0 only; no FD support.
 - `init_can_device()` returns `(m_dev_dict, ch0_bus, ch1_bus)`. `m_dev` contains `{"backend": ..., "buses": {ch_idx: bus}, "config": {...}}`.
 - In multi-channel candle mode, multiple `TZUSB2CANTransmitter` instances share the same `can.Bus`. `_receive_can_data` filters by `channel_id`; direct use in multi-instance setups is not recommended — use `CANCommunicator` instead.

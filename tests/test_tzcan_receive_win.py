@@ -208,9 +208,9 @@ def run_can_receive_win(backend: str, index: int, bitrate: int, duration_s: floa
 
 
 def run_fd_receive_win(backend: str, index: int, arb_bitrate: int, data_bitrate: int, duration_s: float, max_count: Optional[int], filter_id: Optional[int], report_every: int, print_each: bool, time_mode: str, sample_point: Optional[float], data_sample_point: Optional[float]):
-    # FD 接收：仅 candle 后端支持 FD；需安装 python-can-candle
+    # FD 接收：仅 candle 后端支持 FD；需安装 candle-api
     if backend != 'candle':
-        raise RuntimeError("FD 模式需要使用 candle 后端。请安装 python-can-candle 并指定 --backend candle")
+        raise RuntimeError("FD 模式需要使用 candle 后端。请安装 candle-api 并指定 --backend candle")
     # 使用已加载的 TZUSB2CANTransmitter 类
     TX = TZUSB2CANTransmitter
     m_dev, _, _ = TX.init_can_device(baud_rate=arb_bitrate, dbit_baud_rate=data_bitrate, channels=[index], backend=backend, fd=True, sp=sample_point, dsp=data_sample_point)
@@ -271,7 +271,7 @@ def main():
     if args.mode in ("all", "fd"):
         # FD 模式仅支持 candle 后端
         if args.backend != 'candle':
-            raise RuntimeError("FD 模式需要使用 candle 后端。请安装 python-can-candle 并指定 --backend candle")
+            raise RuntimeError("FD 模式需要使用 candle 后端。请安装 candle-api 并指定 --backend candle")
         for dbitrate in fd_data_bitrates:
             print(f"[CAN FD RX] 后端 {args.backend}，设备 index={args.index}，arb={fd_arb_bitrate}，data={dbitrate}")
             run_fd_receive_win(args.backend, index=args.index, arb_bitrate=fd_arb_bitrate, data_bitrate=dbitrate, duration_s=args.duration, max_count=max_count, filter_id=args.filter_id, report_every=args.report_every, print_each=print_each, time_mode=args.time_mode, sample_point=args.sp, data_sample_point=args.dsp)
