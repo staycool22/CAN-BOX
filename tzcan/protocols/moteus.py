@@ -32,6 +32,9 @@ READ_BASE = 0x10
 REPLY_BASE = 0x20
 WRITE_ERROR = 0x30
 READ_ERROR = 0x31
+STREAM_CLIENT_DATA = 0x40
+STREAM_SERVER_DATA = 0x41
+STREAM_CLIENT_POLL = 0x42
 NOP = 0x50
 
 TYPES = [
@@ -186,6 +189,9 @@ class SubframeType(enum.Enum):
     RESPONSE = 3
     WRITE_ERROR = 4
     READ_ERROR = 5
+    STREAM_CLIENT_TO_SERVER = 6
+    STREAM_SERVER_TO_CLIENT = 7
+    STREAM_CLIENT_POLL_SERVER = 8
 
 
 class RegisterSubframe(NamedTuple):
@@ -201,7 +207,13 @@ class ErrorSubframe(NamedTuple):
     error_code: int
 
 
-Subframe = Union[RegisterSubframe, ErrorSubframe]
+class StreamSubframe(NamedTuple):
+    type: SubframeType
+    channel: int
+    data: bytes
+
+
+Subframe = Union[RegisterSubframe, ErrorSubframe, StreamSubframe]
 
 
 @dataclass
@@ -269,6 +281,12 @@ class MoteusResult:
     arbitration_id: int
     values: Dict[int, Any]
     data: bytes
+
+
+class CommandError(RuntimeError):
+    def __init__(self, message: str):
+        super().__init__("Error response:" + message)
+        self.message = message
 
 
 def read_varuint(offset: int, buf: bytes) -> Tuple[Optional[int], int]:
@@ -355,6 +373,11 @@ class Stream:
         if typecode == F32:
             return self.read_f32()
         raise RuntimeError(f"Unknown type: {typecode}")
+
+    def read_bytes(self, count: int) -> bytes:
+        result = self._data[self._offset : self._offset + count]
+        self._offset += count
+        return result
 
 
 class WriteFrame:
@@ -555,6 +578,30 @@ def parse_frame(data: bytes) -> Iterator[Subframe]:
                 register,
                 error_code,
             )
+        elif cmd == STREAM_CLIENT_DATA:
+            channel = stream.read_varuint()
+            size = stream.read_varuint()
+            yield StreamSubframe(
+                SubframeType.STREAM_CLIENT_TO_SERVER,
+                channel,
+                stream.read_bytes(size),
+            )
+        elif cmd == STREAM_SERVER_DATA:
+            channel = stream.read_varuint()
+            size = stream.read_varuint()
+            yield StreamSubframe(
+                SubframeType.STREAM_SERVER_TO_CLIENT,
+                channel,
+                stream.read_bytes(size),
+            )
+        elif cmd == STREAM_CLIENT_POLL:
+            channel = stream.read_varuint()
+            max_length = stream.read_varuint()
+            yield StreamSubframe(
+                SubframeType.STREAM_CLIENT_POLL_SERVER,
+                channel,
+                bytes([max_length]),
+            )
         elif cmd == NOP:
             continue
         else:
@@ -661,6 +708,15 @@ def parse_reply(data: bytes) -> Dict[int, Any]:
     return parse_registers(data)
 
 
+def parse_diagnostic_data(data: bytes, channel: int = 1) -> bytes:
+    response = bytearray()
+    for subframe in parse_frame(data):
+        if isinstance(subframe, StreamSubframe):
+            if subframe.type == SubframeType.STREAM_SERVER_TO_CLIENT and subframe.channel == channel:
+                response.extend(subframe.data)
+    return bytes(response)
+
+
 def parse_message(message_or_arbitration_id: Any, data: Optional[bytes] = None) -> MoteusResult:
     if data is None and hasattr(message_or_arbitration_id, "arbitration_id"):
         arbitration_id = int(message_or_arbitration_id.arbitration_id)
@@ -697,6 +753,7 @@ class MoteusController(CANProtocolBase):
         self.position_resolution = position_resolution or PositionResolution()
         self.current_resolution = current_resolution or CurrentResolution()
         self._query_data, _ = self._make_query_data()
+        self.max_diagnostic_write = 61
 
     def _make_query_data(self, query_resolution: Optional[QueryResolution] = None) -> Tuple[bytes, int]:
         qr = query_resolution or self.query_resolution
@@ -924,6 +981,29 @@ class MoteusController(CANProtocolBase):
             self._append_query(data_buf, query_override)
         return self._make_command(data_buf.getvalue(), reply_required=query)
 
+    def make_diagnostic_write(self, data: bytes, channel: int = 1) -> MoteusCommand:
+        if len(data) > self.max_diagnostic_write:
+            raise ValueError(
+                f"Diagnostic write payload too large: {len(data)} > {self.max_diagnostic_write}"
+            )
+
+        data_buf = io.BytesIO()
+        writer = Writer(data_buf)
+        writer.write_int8(STREAM_CLIENT_DATA)
+        writer.write_int8(channel)
+        writer.write_int8(len(data))
+        data_buf.write(data)
+        return self._make_command(data_buf.getvalue(), reply_required=False)
+
+    def make_diagnostic_read(self, max_length: int = 48, channel: int = 1) -> MoteusCommand:
+        max_length = max(0, min(int(max_length), self.max_diagnostic_write))
+        data_buf = io.BytesIO()
+        writer = Writer(data_buf)
+        writer.write_int8(STREAM_CLIENT_POLL)
+        writer.write_int8(channel)
+        writer.write_int8(max_length)
+        return self._make_command(data_buf.getvalue(), reply_required=True)
+
     def send_command(self, command: MoteusCommand) -> bool:
         return self.send(
             command.arbitration_id,
@@ -938,6 +1018,12 @@ class MoteusController(CANProtocolBase):
 
     def send_stop(self, query: bool = False, query_override: Optional[QueryResolution] = None) -> bool:
         return self.send_command(self.make_stop(query=query, query_override=query_override))
+
+    def send_diagnostic_write(self, data: bytes, channel: int = 1) -> bool:
+        return self.send_command(self.make_diagnostic_write(data=data, channel=channel))
+
+    def send_diagnostic_read(self, max_length: int = 48, channel: int = 1) -> bool:
+        return self.send_command(self.make_diagnostic_read(max_length=max_length, channel=channel))
 
     def send_position(self, **kwargs: Any) -> bool:
         return self.send_command(self.make_position(**kwargs))
@@ -985,6 +1071,42 @@ class MoteusController(CANProtocolBase):
             parsed = parse_message(arb_id, data)
             return parsed.id, parsed
 
+    def receive_diagnostic(self, timeout: float = 0.0, channel: int = 1) -> Tuple[Optional[int], Optional[bytes]]:
+        deadline = time.monotonic() + max(timeout, 0.0)
+        while True:
+            remaining = max(deadline - time.monotonic(), 0.0) if timeout > 0 else timeout
+            arb_id, data = self._receive_raw(timeout=remaining)
+            if arb_id is None or data is None:
+                return None, None
+            if (arb_id & 0x7F) != self.source_id:
+                if timeout <= 0:
+                    return None, None
+                if time.monotonic() >= deadline:
+                    return None, None
+                continue
+
+            parsed = parse_diagnostic_data(data, channel=channel)
+            if parsed:
+                return (arb_id >> 8) & 0x7F, parsed
+
+            if timeout <= 0:
+                return None, None
+            if time.monotonic() >= deadline:
+                return None, None
+
+    def diagnostic_read(
+        self,
+        max_length: int = 48,
+        channel: int = 1,
+        timeout: float = 0.1,
+    ) -> Tuple[Optional[int], Optional[bytes]]:
+        if not self.send_diagnostic_read(max_length=max_length, channel=channel):
+            return None, None
+        return self.receive_diagnostic(timeout=timeout, channel=channel)
+
+    def diagnostic_write(self, data: bytes, channel: int = 1) -> bool:
+        return self.send_diagnostic_write(data=data, channel=channel)
+
     def query(self, query_override: Optional[QueryResolution] = None, timeout: float = 0.1) -> Tuple[Optional[int], Optional[MoteusResult]]:
         if not self.send_query(query_override):
             return None, None
@@ -1026,6 +1148,230 @@ class MoteusController(CANProtocolBase):
             return self.receive_decode(timeout=timeout)
         return True
 
+    def get_config(
+        self,
+        path: str,
+        *,
+        channel: int = 1,
+        timeout: float = 0.1,
+        idle_timeout: float = 0.5,
+        stop_telemetry: bool = False,
+    ) -> str:
+        stream = DiagnosticStream(
+            self,
+            channel=channel,
+            poll_timeout=timeout,
+            idle_timeout=idle_timeout,
+        )
+        if stop_telemetry:
+            stream.stop_telemetry()
+        response = stream.command(
+            f"conf get {path}".encode("utf8"),
+            allow_any_response=True,
+        )
+        return response.decode("utf8").strip()
+
+    def set_config(
+        self,
+        path: str,
+        value: Any,
+        *,
+        channel: int = 1,
+        timeout: float = 0.1,
+        idle_timeout: float = 0.5,
+        stop_telemetry: bool = False,
+    ) -> None:
+        stream = DiagnosticStream(
+            self,
+            channel=channel,
+            poll_timeout=timeout,
+            idle_timeout=idle_timeout,
+        )
+        if stop_telemetry:
+            stream.stop_telemetry()
+        stream.command(f"conf set {path} {value}".encode("utf8"))
+
+    def set_pid_position(
+        self,
+        *,
+        kp: Optional[float] = None,
+        ki: Optional[float] = None,
+        kd: Optional[float] = None,
+        ilimit: Optional[float] = None,
+        channel: int = 1,
+        timeout: float = 0.1,
+        idle_timeout: float = 0.5,
+        stop_telemetry: bool = False,
+    ) -> None:
+        updates = {
+            "servo.pid_position.kp": kp,
+            "servo.pid_position.ki": ki,
+            "servo.pid_position.kd": kd,
+            "servo.pid_position.ilimit": ilimit,
+        }
+        self._set_multiple_configs(
+            updates,
+            channel=channel,
+            timeout=timeout,
+            idle_timeout=idle_timeout,
+            stop_telemetry=stop_telemetry,
+        )
+
+    def set_pid_dq(
+        self,
+        *,
+        kp: Optional[float] = None,
+        ki: Optional[float] = None,
+        kd: Optional[float] = None,
+        channel: int = 1,
+        timeout: float = 0.1,
+        idle_timeout: float = 0.5,
+        stop_telemetry: bool = False,
+    ) -> None:
+        updates = {
+            "servo.pid_dq.kp": kp,
+            "servo.pid_dq.ki": ki,
+            "servo.pid_dq.kd": kd,
+        }
+        self._set_multiple_configs(
+            updates,
+            channel=channel,
+            timeout=timeout,
+            idle_timeout=idle_timeout,
+            stop_telemetry=stop_telemetry,
+        )
+
+    def _set_multiple_configs(
+        self,
+        updates: Dict[str, Optional[float]],
+        *,
+        channel: int,
+        timeout: float,
+        idle_timeout: float,
+        stop_telemetry: bool,
+    ) -> None:
+        stream = DiagnosticStream(
+            self,
+            channel=channel,
+            poll_timeout=timeout,
+            idle_timeout=idle_timeout,
+        )
+        if stop_telemetry:
+            stream.stop_telemetry()
+        for path, value in updates.items():
+            if value is None:
+                continue
+            stream.command(f"conf set {path} {value}".encode("utf8"))
+
+
+class DiagnosticStream:
+    def __init__(
+        self,
+        controller: MoteusController,
+        *,
+        channel: int = 1,
+        verbose: bool = False,
+        poll_timeout: float = 0.1,
+        idle_timeout: float = 0.5,
+    ):
+        self.controller = controller
+        self.channel = int(channel)
+        self.verbose = bool(verbose)
+        self.poll_timeout = float(poll_timeout)
+        self.idle_timeout = float(idle_timeout)
+        self._read_data = b""
+
+    def write(self, data: bytes) -> None:
+        offset = 0
+        max_len = self.controller.max_diagnostic_write
+        while offset < len(data):
+            chunk = data[offset : offset + max_len]
+            if not self.controller.send_diagnostic_write(data=chunk, channel=self.channel):
+                raise RuntimeError("Failed to send diagnostic write")
+            offset += len(chunk)
+
+    def write_message(self, data: Union[str, bytes]) -> None:
+        if isinstance(data, str):
+            data = data.encode("utf8")
+        if self.verbose:
+            print(f"> {data}")
+        self.write(data + b"\n")
+
+    def flush_read(self, timeout: float = 0.2) -> None:
+        self._read_data = b""
+        deadline = time.monotonic() + max(timeout, 0.0)
+        while True:
+            remaining = max(deadline - time.monotonic(), 0.0)
+            if remaining <= 0.0:
+                self._read_data = b""
+                return
+            _, data = self.controller.diagnostic_read(
+                max_length=self.controller.max_diagnostic_write,
+                channel=self.channel,
+                timeout=min(self.poll_timeout, remaining),
+            )
+            if not data:
+                self._read_data = b""
+                return
+
+    def stop_telemetry(self) -> None:
+        self.write_message(b"tel stop")
+        self.flush_read()
+
+    def _poll(self) -> bytes:
+        _, data = self.controller.diagnostic_read(
+            max_length=self.controller.max_diagnostic_write,
+            channel=self.channel,
+            timeout=self.poll_timeout,
+        )
+        if data:
+            self._read_data += data
+            return data
+        return b""
+
+    def _read_maybe_empty_line(self) -> bytes:
+        deadline = time.monotonic() + self.idle_timeout
+        while b"\n" not in self._read_data and b"\r" not in self._read_data:
+            if self._poll():
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Timed out waiting for diagnostic response")
+            time.sleep(min(0.01, self.poll_timeout))
+
+        first_newline = min(
+            (self._read_data.find(c) for c in b"\r\n" if c in self._read_data),
+            default=None,
+        )
+        if first_newline is None:
+            raise TimeoutError("Timed out waiting for diagnostic newline")
+        result = self._read_data[: first_newline + 1]
+        self._read_data = self._read_data[first_newline + 1 :]
+        return result
+
+    def readline(self) -> bytes:
+        while True:
+            line = self._read_maybe_empty_line().rstrip()
+            if len(line) > 0:
+                if self.verbose:
+                    print(f"< {line}")
+                return line
+
+    def read_until_ok(self) -> bytes:
+        result = bytearray()
+        while True:
+            line = self.readline()
+            if line.startswith(b"OK"):
+                return bytes(result)
+            if line.startswith(b"ERR"):
+                raise CommandError(line.decode("latin1"))
+            result.extend(line + b"\n")
+
+    def command(self, data: Union[str, bytes], allow_any_response: bool = False) -> bytes:
+        self.write_message(data)
+        if allow_any_response:
+            return self.readline()
+        return self.read_until_ok()
+
 
 MoteusCAN = MoteusController
 
@@ -1038,22 +1384,29 @@ __all__ = [
     "READ_BASE",
     "REPLY_BASE",
     "NOP",
+    "STREAM_CLIENT_DATA",
+    "STREAM_SERVER_DATA",
+    "STREAM_CLIENT_POLL",
     "Mode",
     "Register",
     "RegisterSubframe",
     "ErrorSubframe",
+    "StreamSubframe",
     "SubframeType",
     "QueryResolution",
     "PositionResolution",
     "CurrentResolution",
     "MoteusCommand",
     "MoteusResult",
+    "CommandError",
     "Writer",
     "WriteCombiner",
     "make_arbitration_id",
     "parse_frame",
     "parse_reply",
+    "parse_diagnostic_data",
     "parse_message",
+    "DiagnosticStream",
     "MoteusController",
     "MoteusCAN",
 ]

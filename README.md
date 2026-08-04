@@ -19,6 +19,7 @@
 |---|---|
 | **[docs/usage.md](docs/usage.md)** | 完整用法指南：单/多通道、CAN FD、VESC 协议、ETHCAN、API 速查 |
 | **[docs/quick_start.md](docs/quick_start.md)** | backend 快速开始：各 backend 对应系统、依赖、前置条件与快速验证 |
+| **[docs/diagnostics_module.md](docs/diagnostics_module.md)** | 通信诊断模块说明：快照结构、三种接入方式、常见诊断结论、演示脚本与回归测试 |
 | **[docs/signal_plot.md](docs/signal_plot.md)** | GUI 信号解析与绘图：可视化定义协议（含多段拼接/IEEE-754 浮点）、解码、多路实时曲线 |
 | **[docs/send_presets.md](docs/send_presets.md)** | GUI 常用报文：保存/快速切换发送配置，新增/编辑、保存/加载、填入主发送 |
 | **[docs/test_tzcan_vesc.md](docs/test_tzcan_vesc.md)** | VESC 集成测试脚本详解（`tests/test_tzcan_vesc.py` 用法与协议说明） |
@@ -100,10 +101,18 @@ python3 tests/test_tzcan_multichannel.py --channels 0 1 2 3 --tx-channels 0 1 --
 # VESC 电机
 python3 tests/test_tzcan_vesc.py --iface 0 --can-br 500k --vesc-id 1 --mode receive
 
+# 通信诊断模块演示（moteus）
+python3 tools/diagnostics_demo.py --scenario ok --servo-id 1
+python3 tools/diagnostics_demo.py --scenario wrong-id --servo-id 30
+python3 tools/diagnostics_demo.py --scenario multi-id --servo-ids 31,32,33,34,35,36
+python3 tools/diagnostics_demo.py --scenario freq --servo-id 1 --target-hz 200 --duration 5
+
 # Windows — 接收 / 发送（candle/gs_usb）
 python tests/test_tzcan_receive_win.py --mode can --backend candle --index 0 --can-br 500k
 python tests/test_tzcan_send_win.py    --mode fd  --backend candle --index 0 --fd-arb 500k --fd-dbr 5m
 ```
+
+> 诊断模块详细说明（快照、三种接入方式、常见 finding、pytest 回归、演示方式）→ **[docs/diagnostics_module.md](docs/diagnostics_module.md)**
 
 ## GUI
 
@@ -133,17 +142,19 @@ python  gui/main_gui.py          # Windows
 │       └── vesc.py         # VESC_CAN：VESC 无刷电机 CAN 协议编解码
 ├── docs
 │   ├── usage.md            # 完整用法指南（单/多通道、FD、VESC、ETHCAN、API 速查）
+│   ├── diagnostics_module.md # 通信诊断模块说明（快照、规则、日志、演示脚本、回归测试）
 │   └── signal_plot.md      # GUI 信号解析与绘图（可视化协议、解码、多路实时曲线）
 ├── gui
 │   ├── can_communicator.py         # 后台收发/调度器，供 GUI 使用
 │   ├── main_gui.py                 # PySide6 上位机
 │   └── signal_plot/                # 信号解析与绘图（codec 引擎 + 窗口 + 协议/布局示例）
+├── tools
+│   ├── diagnostics_demo.py         # 通信诊断模块统一演示脚本（moteus 场景）
+│   ├── socketcan_tool.py           # SocketCAN 设备发现与自动配置（DEVICE_CONFIG 为身份映射单一来源）
+│   └── README_CAN_DEBUG_CN.md      # SocketCAN 设备配置与应用集成指南（DEVICE_CONFIG 配置、设备识别、应用集成）
 ├── tests
 │   ├── test_tzcan_multichannel.py  # 多通道并发收发测试
 │   ├── test_tzcan_vesc.py          # VESC 协议集成测试
-├── tools
-│   ├── socketcan_tool.py           # SocketCAN 设备发现与自动配置（DEVICE_CONFIG 为身份映射单一来源）
-│   └── README_CAN_DEBUG_CN.md      # SocketCAN 设备配置与应用集成指南（DEVICE_CONFIG 配置、设备识别、应用集成）
 └── requirements.txt
 ```
 ## ETHCAN（以太网转 CAN）
