@@ -237,6 +237,10 @@ cannelloni --help
 
 ### 6.3 创建桥接环境
 
+> **通常不需要手工执行这一步**：Python 里打开 `TZETHCAN`（`CANMessageTransmitter.open(...)`）
+> 时会自动做同样的幂等搭桥（vcan 不存在就创建、cannelloni 没跑就启动、已就绪直接跳过）。
+> 手工方式仅在排查问题或关闭自动搭桥（`ETHCAN_AUTO_SETUP=0`）时需要。
+
 本项目已经提供了两种方式：
 
 方式一：直接使用旧脚本
@@ -256,14 +260,16 @@ cd tools/eth
 
 ```bash
 python3 tools/eth/ethcan_tool.py --discover
-python3 tools/eth/ethcan_tool.py --setup --remote-ip 192.168.100.10
+python3 tools/eth/ethcan_tool.py --ensure --remote-ip 192.168.100.10   # 幂等确保（推荐）
+python3 tools/eth/ethcan_tool.py --setup --remote-ip 192.168.100.10    # 强制重建（killall 后全量重启）
 python3 tools/eth/ethcan_tool.py --health-check --check-vcan --check-process --check-remote-ip
 ```
 
 常用说明：
 
 - `--discover`：查看当前 `vcan` / `cannelloni` 状态
-- `--setup`：创建 `vcan` 并启动 `cannelloni`
+- `--ensure`：幂等确保 vcan + cannelloni 就绪（自动加载同款逻辑，只补缺失通道，不 killall）
+- `--setup`：创建 `vcan` 并（killall 后）重启 `cannelloni`
 - `--health-check`：检查接口、进程、远端 IP 是否可达
 - `--remote-ip`：指定 ETHCAN 设备 IP
 

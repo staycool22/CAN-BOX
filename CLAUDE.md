@@ -30,8 +30,13 @@ python3 tools/socketcan_tool.py --shutdown   # Bring down all interfaces
 ```
 
 **Cannelloni bridge** (required for `TZETHCANTransmitter`):
+
 ```bash
+# 手工方式（自动搭桥关闭或失败时用）
 ./setup_cannelloni.sh
+
+# 推荐：幂等确保（TZETHCAN 打开时自动调用的同一逻辑）
+python3 tools/eth/ethcan_tool.py --ensure
 ```
 
 ## Running Tests
@@ -130,7 +135,7 @@ channel_idx = _can_idx(can_handles.get('can_handle_chassis', 'can0'))
 
 - **Control plane**: Sends a custom UDP packet (Cannelloni OpCode 1) to `192.168.1.10`, port `20000 + channel_index` to configure baud rate on the HPM hardware board.
 - **Data plane**: Uses SocketCAN on `vcan0`–`vcan3` interfaces bridged by `cannelloni`.
-- Requires `setup_cannelloni.sh` to be running before use.
+- The vcan interfaces and cannelloni bridges are set up **automatically** on open via `ethcan_tool.ensure_ethcan_ready` (idempotent; disable with `ETHCAN_AUTO_SETUP=0` and run `setup_cannelloni.sh` manually).
 
 ## Key Configuration Points
 
