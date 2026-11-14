@@ -1,0 +1,14 @@
+[Unit]
+Description=CAN FD virtual interface vcan%i for TZ ETHCAN
+Before=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/modprobe vcan
+ExecStart=-/usr/sbin/ip link add dev vcan%i type vcan
+ExecStart=/usr/sbin/ip link set dev vcan%i mtu 72
+ExecStart=/usr/sbin/ip link set dev vcan%i up
+
+[Install]
+WantedBy=multi-user.target

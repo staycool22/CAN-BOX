@@ -232,14 +232,31 @@ sudo cmake --install build
 安装完成后建议先确认：
 
 ```bash
-cannelloni --help
+cannelloni -h
 ```
 
-### 6.3 创建桥接环境
+#### 本机用户目录安装（无需 Conda）
 
-> **通常不需要手工执行这一步**：Python 里打开 `TZETHCAN`（`CANMessageTransmitter.open(...)`）
-> 时会自动做同样的幂等搭桥（vcan 不存在就创建、cannelloni 没跑就启动、已就绪直接跳过）。
-> 手工方式仅在排查问题或关闭自动搭桥（`ETHCAN_AUTO_SETUP=0`）时需要。
+没有系统安装权限时，可将源码放到 `~/.local/share`，程序安装到
+`~/.local/bin`。创建 `vcan` 接口仍需要管理员权限：
+
+```bash
+mkdir -p "$HOME/.local/share"
+git clone --depth 1 https://github.com/mguentner/cannelloni.git "$HOME/.local/share/cannelloni-src"
+cmake -S "$HOME/.local/share/cannelloni-src" -B /tmp/pbox-cannelloni-build \
+  -DCMAKE_BUILD_TYPE=Release -DSCTP_SUPPORT=OFF -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+cmake --build /tmp/pbox-cannelloni-build --parallel 2
+cmake --install /tmp/pbox-cannelloni-build
+"$HOME/.local/bin/cannelloni" -h
+python3 -m pip install --user python-can==4.6.1
+```
+
+当前本机已安装 cannelloni 2.1.2（源码 commit
+`a7776f82fc09d11a492414b3c2482eaebd2027d4`），程序路径为
+`/home/cst/.local/bin/cannelloni`。使用用户级 systemd 服务时须确保
+`~/.local/bin` 在 PATH 中，或显式指定 `--cannelloni-bin`。
+
+### 6.3 创建桥接环境
 
 本项目已经提供了两种方式：
 
@@ -260,18 +277,33 @@ cd tools/eth
 
 ```bash
 python3 tools/eth/ethcan_tool.py --discover
-python3 tools/eth/ethcan_tool.py --ensure --remote-ip 192.168.100.10   # 幂等确保（推荐）
-python3 tools/eth/ethcan_tool.py --setup --remote-ip 192.168.100.10    # 强制重建（killall 后全量重启）
+python3 tools/eth/ethcan_tool.py --setup --remote-ip 192.168.100.10
 python3 tools/eth/ethcan_tool.py --health-check --check-vcan --check-process --check-remote-ip
 ```
 
 常用说明：
 
 - `--discover`：查看当前 `vcan` / `cannelloni` 状态
-- `--ensure`：幂等确保 vcan + cannelloni 就绪（自动加载同款逻辑，只补缺失通道，不 killall）
-- `--setup`：创建 `vcan` 并（killall 后）重启 `cannelloni`
+- `--setup`：创建 `vcan` 并启动 `cannelloni`
 - `--health-check`：检查接口、进程、远端 IP 是否可达
 - `--remote-ip`：指定 ETHCAN 设备 IP
+
+本机五关节机械臂仅使用通道 0，ETHCAN IP 为 `192.168.100.14`。
+在 `drivers/can-box` 目录执行：
+
+```bash
+python3 tools/eth/ethcan_tool.py --setup --remote-ip 192.168.100.14 --channels 0 \
+  --cannelloni-bin "$HOME/.local/bin/cannelloni" \
+  --log-dir "$HOME/.local/state/pbox-ethcan"
+python3 tools/eth/ethcan_tool.py --health-check --check-vcan --check-process \
+  --check-remote-ip --remote-ip 192.168.100.14 --channels 0 \
+  --cannelloni-bin "$HOME/.local/bin/cannelloni"
+```
+
+setup 会调用 sudo 并要求本机密码，还会停止已有 cannelloni 进程；
+不要在其他 CAN 桥接业务运行时执行。这里只搭建桥接，不发送电机使能或运动命令。
+`vcan` 接口和工具拉起的桥接进程不会自动在重启后恢复。
+ping、接口和进程检查通过仅表示桥接前置条件满足，不能证明电机反馈正常。
 
 ### 6.4 快速验证
 

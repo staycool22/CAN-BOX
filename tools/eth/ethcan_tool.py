@@ -1,28 +1,27 @@
 import argparse
+from contextlib import contextmanager, nullcontext
 import glob
 import os
 import platform
-import re
 import shutil
-import signal
 import socket
 import subprocess
 import sys
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import List, Sequence, Tuple
 
 
-DEFAULT_REMOTE_IP = "192.168.100.10"
+DEFAULT_REMOTE_IP = "192.168.150.150"
 DEFAULT_PORT_BASE = 20000
-DEFAULT_TIMEOUT_US = 20000
+DEFAULT_TIMEOUT_US = 5000
 DEFAULT_CHANNELS = [0, 1, 2, 3]
-DEFAULT_LOG_DIR = os.path.join(os.path.expanduser("~"), ".cache", "t9", "cannelloni")
-# HPM 板 4 通道一组：vcan0-3 / vcan4-7 / ... 各对应一块板，组内通道号 = channel % 4
-CHANNELS_PER_BOARD = 4
 EXIT_OK = 0
 EXIT_INVALID_USAGE = 1
 EXIT_LINK_FAILURE = 2
 DEFAULT_PING_TIMEOUT_S = 1
+CANFD_MTU = 72
+DEFAULT_READY_WAIT_S = 60
 
 
 class LinkCheckError(RuntimeError):
@@ -67,7 +66,6 @@ def ping_remote_ip(
         return True, "reachable"
 
     detail = (result.stderr or result.stdout).strip()
-    detail = " ".join(detail.split())  # ping 输出多行，压成一行便于日志/异常显示
     if not detail:
         detail = f"ping exited with code {result.returncode}"
     return False, detail
@@ -88,6 +86,58 @@ def interface_exists(iface: str) -> bool:
     return os.path.exists(f"/sys/class/net/{iface}")
 
 
+def interface_mtu(iface: str):
+    try:
+        return int(Path(f"/sys/class/net/{iface}/mtu").read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def interface_is_up(iface: str) -> bool:
+    try:
+        return bool(int(Path(f"/sys/class/net/{iface}/flags").read_text().strip(), 16) & 1)
+    except (OSError, ValueError):
+        return False
+
+
+def vcan_ready(iface: str) -> bool:
+    return interface_exists(iface) and interface_mtu(iface) == CANFD_MTU and interface_is_up(iface)
+
+
+def wait_for_boot_ready(
+    channels: Sequence[int], remote_ip: str, ping_timeout_s: int,
+    wait_s: float, dry_run: bool = False,
+) -> None:
+    """Wait for the system vcan unit and wired board before starting the bridge."""
+    deadline = time.monotonic() + wait_s
+    print(f"Waiting up to {wait_s:g}s for vcan and ETHCAN board {remote_ip}")
+    while True:
+        missing = [f"vcan{ch}" for ch in channels if not vcan_ready(f"vcan{ch}")]
+        if missing and not dry_run:
+            detail = f"{', '.join(missing)} not UP with MTU {CANFD_MTU}; check tz-vcan@<channel>.service"
+        else:
+            reachable, detail = ping_remote_ip(
+                remote_ip, timeout_s=ping_timeout_s, dry_run=dry_run)
+            if reachable:
+                return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or dry_run:
+            raise LinkCheckError(f"ETHCAN startup timed out: {detail}")
+        time.sleep(min(2.0, remaining))
+
+
+def privileged_command(command: Sequence[str], dry_run: bool = False) -> None:
+    # Never prompt for a password inside a systemd user service.
+    prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    result = run_command([*prefix, *command], check=False, dry_run=dry_run)
+    if result.returncode:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(
+            f"Cannot prepare vcan: {detail}. Install/enable tz-vcan@<channel>.service "
+            "once as administrator; do not run the robot server as root."
+        )
+
+
 def discover_vcan_interfaces() -> List[str]:
     interfaces = [os.path.basename(path) for path in glob.glob("/sys/class/net/vcan*")]
     interfaces.sort(key=lambda name: int(name.replace("vcan", "")))
@@ -96,14 +146,24 @@ def discover_vcan_interfaces() -> List[str]:
 
 def setup_vcan_interfaces(channels: Sequence[int], dry_run: bool = False) -> None:
     print("\n--- Setting up vcan interfaces ---")
-    run_command(["sudo", "modprobe", "vcan"], dry_run=dry_run)
+    if any(not interface_exists(f"vcan{ch}") for ch in channels):
+        privileged_command(["modprobe", "vcan"], dry_run=dry_run)
     for ch in channels:
         iface = f"vcan{ch}"
+        if vcan_ready(iface):
+            print(f"{iface} already UP (CAN FD MTU={CANFD_MTU})")
+            continue
         if not interface_exists(iface):
             print(f"Creating {iface}...")
-            run_command(["sudo", "ip", "link", "add", "dev", iface, "type", "vcan"], dry_run=dry_run)
-        run_command(["sudo", "ip", "link", "set", iface, "up"], dry_run=dry_run)
-        print(f"{iface} is UP")
+            privileged_command(["ip", "link", "add", "dev", iface, "type", "vcan"], dry_run=dry_run)
+        # New kernels default vcan to CAN XL MTU; cannelloni 2.1.2 requires CAN FD MTU.
+        if interface_mtu(iface) != CANFD_MTU:
+            privileged_command(["ip", "link", "set", iface, "down"], dry_run=dry_run)
+            privileged_command(["ip", "link", "set", iface, "mtu", str(CANFD_MTU)], dry_run=dry_run)
+        privileged_command(["ip", "link", "set", iface, "up"], dry_run=dry_run)
+        if not dry_run and not vcan_ready(iface):
+            raise RuntimeError(f"{iface} is not UP with MTU {CANFD_MTU}")
+        print(f"{iface} is UP (CAN FD MTU={CANFD_MTU})")
     print("--- vcan setup complete ---\n")
 
 
@@ -153,7 +213,7 @@ def build_cannelloni_command(
         str(timeout_us),
     ]
     if sort_by_sequence:
-        command.append("-S")
+        command.append("-s")
     return command
 
 
@@ -229,286 +289,121 @@ def is_udp_port_available(port: int) -> Tuple[bool, str]:
         sock.close()
 
 
+def resolve_cannelloni(binary: str) -> str:
+    resolved = shutil.which(binary)
+    if resolved is None and binary == "cannelloni":
+        resolved = shutil.which(str(Path.home() / ".local/bin/cannelloni"))
+    if resolved is None:
+        raise RuntimeError(f"cannelloni not found: {binary}; use --cannelloni-bin")
+    return resolved
+
+
+def bridge_processes(binary: str):
+    """Read argv, not shell command text, so CLI checks cannot match themselves."""
+    processes = []
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            argv = [os.fsdecode(arg) for arg in path.read_bytes().split(b"\0") if arg]
+        except (OSError, ProcessLookupError):
+            continue
+        if argv and os.path.basename(argv[0]) == os.path.basename(binary):
+            processes.append((int(path.parent.name), argv))
+    return processes
+
+
+@contextmanager
+def bridge_setup_lock():
+    import fcntl
+
+    directory = Path(os.environ.get("XDG_RUNTIME_DIR") or Path.home() / ".cache") / "tzcan"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(directory / "bridge.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        deadline = time.monotonic() + 10.0
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Another ETHCAN setup is still running")
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
+
+
+def ensure_bridge(
+    channel: int, remote_ip: str, local_port: int, remote_port: int,
+    timeout_us: int, binary: str, sort_by_sequence: bool = False,
+    log_dir: str = "", dry_run: bool = False,
+) -> None:
+    """Idempotent startup. Conflicts are errors, never grounds to kill a bridge."""
+    iface = f"vcan{channel}"
+    command = build_cannelloni_command(
+        iface, remote_ip, local_port, remote_port, timeout_us, binary, sort_by_sequence)
+    owners = []
+    for pid, argv in bridge_processes(binary):
+        options = {arg: argv[i + 1] for i, arg in enumerate(argv[:-1])
+                   if arg in ("-I", "-l")}
+        if options.get("-I") == iface or options.get("-l") == str(local_port):
+            owners.append((pid, argv))
+    if owners:
+        if len(owners) != 1 or owners[0][1][1:] != command[1:]:
+            raise RuntimeError(
+                f"Conflicting bridge for {iface}/UDP {local_port}: {owners}. "
+                "Stop the old bridge only after the robot is safely disabled."
+            )
+        if not vcan_ready(iface) or is_udp_port_available(local_port)[0]:
+            raise RuntimeError(f"Existing bridge for {iface} is not ready; leaving it untouched")
+        print(f"Reusing bridge pid={owners[0][0]}: {' '.join(command)}")
+        return
+    available, detail = is_udp_port_available(local_port)
+    if not available:
+        raise RuntimeError(f"UDP {local_port} already occupied: {detail}")
+    setup_vcan_interfaces([channel], dry_run=dry_run)
+    print(f"Starting bridge: {' '.join(command)}")
+    if dry_run:
+        return
+    directory = (Path(log_dir) if log_dir else
+                 Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "tzcan")
+    directory.mkdir(parents=True, exist_ok=True)
+    log_path = directory / f"cannelloni_ch{channel}.log"
+    # Do not leave a daemon holding a parent's captured stdout pipe open.
+    with log_path.open("a") as log:
+        proc = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            code = proc.poll()
+            if code is not None:
+                raise RuntimeError(f"cannelloni exited with status {code} for {iface}; log={log_path}")
+            if not is_udp_port_available(local_port)[0]:
+                print(f"Bridge ready: {iface} -> {remote_ip}:{remote_port}, pid={proc.pid}; log={log_path}")
+                return
+            time.sleep(0.05)
+        raise RuntimeError(f"cannelloni did not bind UDP {local_port}")
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        raise
+
+
 def has_running_cannelloni(binary: str) -> Tuple[bool, List[str]]:
     process_name = os.path.basename(binary) or "cannelloni"
     result = subprocess.run(
-        ["pgrep", "-af", process_name],
+        ["pgrep", "-ax", process_name],
         check=False,
         capture_output=True,
         text=True,
     )
     lines = [line for line in result.stdout.splitlines() if line.strip()]
     return bool(lines), lines
-
-
-# ---------------------------------------------------------------------------
-# 幂等自动搭桥（供 TZETHCANTransmitter.init_can_device 在打开 vcan 前调用，
-# 也支持 CLI `--ensure`）。与 `--setup` 的区别：
-#   - 只触碰本次请求的通道，不 killall 其他通道/其他域的桥接进程；
-#   - 已就绪的直接跳过（vcan 已 UP、cannelloni 参数一致），避免每次初始化重复 sudo；
-#   - 仅在真正需要启动桥接时才检查 cannelloni 二进制与远端连通性。
-# ---------------------------------------------------------------------------
-
-def interface_is_up(iface: str) -> bool:
-    """接口存在且 IFF_UP 置位。vcan 的 operstate 恒为 unknown，只能用 flags 判断。"""
-    try:
-        with open(f"/sys/class/net/{iface}/flags") as stream:
-            return bool(int(stream.read().strip(), 16) & 0x1)
-    except (OSError, ValueError):
-        return False
-
-
-def default_remote_port(channel: int, remote_port_base: int = DEFAULT_PORT_BASE) -> int:
-    """HPM 板上该通道的数据端口：每块板 4 通道，板上通道号 = channel % 4。"""
-    return int(remote_port_base) + (int(channel) % CHANNELS_PER_BOARD)
-
-
-def default_local_port(channel: int, local_port_base: int = DEFAULT_PORT_BASE) -> int:
-    """本地监听端口约定（与 setup_cannelloni*.sh 一致）：
-    vcan0-3 -> 20000+ch，vcan4-7 -> 21000+(ch-4)，每多一块板基址 +1000。
-    本地端口只需本机唯一（远端靠 remote_ip:remote_port 区分）。
-    """
-    ch = int(channel)
-    return int(local_port_base) + 1000 * (ch // CHANNELS_PER_BOARD) + (ch % CHANNELS_PER_BOARD)
-
-
-def _int_or_none(value: Optional[str]) -> Optional[int]:
-    try:
-        return int(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
-
-
-def has_cannelloni_for_iface(binary: str, iface: str) -> Tuple[bool, Optional[int], Optional[dict]]:
-    """检查是否已有 cannelloni 进程桥接指定 vcan。
-
-    Returns: (running, pid, params)，params 解析出的命令行参数
-    （{"-R": ip, "-r": remote_port, "-l": local_port, ...}），未运行或无法解析时为 None。
-    """
-    process_name = os.path.basename(binary) or "cannelloni"
-    result = subprocess.run(
-        ["pgrep", "-af", process_name],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    for line in result.stdout.splitlines():
-        line = line.strip()
-        if not line or f"-I {iface} " not in line:
-            continue
-        pid_text, _, cmdline = line.partition(" ")
-        if not pid_text.isdigit():
-            continue
-        params = {}
-        for flag in ("-R", "-r", "-l", "-t"):
-            match = re.search(rf"(?:^|\s){re.escape(flag)}\s+(\S+)", cmdline)
-            if match:
-                params[flag] = match.group(1)
-        return True, int(pid_text), params
-    return False, None, None
-
-
-def stop_cannelloni_pid(pid: int) -> None:
-    """终止单个 cannelloni 进程（非 killall，避免误伤其他通道的桥）。"""
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except PermissionError:
-        run_command(["sudo", "kill", str(pid)], check=False)
-    except ProcessLookupError:
-        pass
-
-
-def start_cannelloni_instance(
-    iface: str,
-    remote_ip: str,
-    local_port: int,
-    remote_port: int,
-    timeout_us: int,
-    binary: str,
-    sort_by_sequence: bool = False,
-    log_dir: str = "",
-    dry_run: bool = False,
-) -> Optional[int]:
-    """启动单个 cannelloni 桥接进程，返回 pid；dry_run 返回 None。"""
-    command = build_cannelloni_command(
-        iface=iface,
-        remote_ip=remote_ip,
-        local_port=local_port,
-        remote_port=remote_port,
-        timeout_us=timeout_us,
-        binary=binary,
-        sort_by_sequence=sort_by_sequence,
-    )
-    print(f"Running: {' '.join(command)}")
-    if dry_run:
-        print(
-            f"Dry-run bridge: {iface} <-> {remote_ip}:{remote_port} "
-            f"(local={local_port})"
-        )
-        return None
-
-    stdout_target = subprocess.DEVNULL
-    stderr_target = subprocess.DEVNULL
-    log_fd = None
-    log_path = ""
-    if log_dir:
-        os.makedirs(log_dir, exist_ok=True)
-        log_path = os.path.join(log_dir, f"{iface}.log")
-        log_fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o644)
-        stdout_target = log_fd
-        stderr_target = log_fd
-    try:
-        proc = subprocess.Popen(
-            command,
-            stdout=stdout_target,
-            stderr=stderr_target,
-            start_new_session=True,
-        )
-    finally:
-        if log_fd is not None:
-            os.close(log_fd)
-    log_hint = f", log={log_path}" if log_path else ""
-    print(
-        f"Started bridge: {iface} <-> {remote_ip}:{remote_port} "
-        f"(local={local_port}, pid={proc.pid}{log_hint})"
-    )
-    return proc.pid
-
-
-def ensure_ethcan_ready(
-    channel_networks: Dict[int, Dict[str, object]],
-    timeout_us: int = DEFAULT_TIMEOUT_US,
-    cannelloni_bin: str = "cannelloni",
-    sort_by_sequence: bool = False,
-    log_dir: str = DEFAULT_LOG_DIR,
-    ping_timeout_s: int = DEFAULT_PING_TIMEOUT_S,
-    dry_run: bool = False,
-) -> None:
-    """幂等地确保 ETHCAN 数据面就绪：vcan 接口 UP + cannelloni 桥接在跑。
-
-    等价于手工执行 setup_cannelloni*.sh，但只处理本次请求的通道：
-    - 已 UP 的 vcan 不重复执行 sudo 配置；
-    - 已运行且 remote_ip/端口一致（或无法解析参数）的桥接直接跳过；
-    - 参数不一致的旧桥接按 pid 单独重启，不动其他通道；
-    - 只有真正需要变更时才做 sudo / cannelloni 检查 / 远端连通性检查。
-
-    Args:
-        channel_networks: {channel: {"remote_ip": str, "remote_port": int,
-                                     "local_port": int}}。
-        timeout_us: cannelloni flush 超时（微秒）。
-        log_dir: 桥接日志目录（默认 ~/.cache/t9/cannelloni，与 setup 脚本一致）。
-    """
-    if not channel_networks:
-        return
-    ensure_linux()
-    channels = sorted(int(ch) for ch in channel_networks)
-
-    # ── 阶段 A：纯检查（无副作用），算出真正要动的部分 ──────────────────
-    need_vcan_setup = [ch for ch in channels if not interface_is_up(f"vcan{ch}")]
-    to_start = []
-    stale_pids = []
-    for ch in channels:
-        net = channel_networks[ch]
-        remote_ip = str(net["remote_ip"])
-        remote_port = int(net["remote_port"])
-        local_port = int(net["local_port"])
-        iface = f"vcan{ch}"
-        running, pid, params = has_cannelloni_for_iface(cannelloni_bin, iface)
-        if running and params:
-            same = (
-                params.get("-R") == remote_ip
-                and _int_or_none(params.get("-r")) == remote_port
-                and _int_or_none(params.get("-l")) == local_port
-            )
-            if same:
-                print(
-                    f"Bridge already running: {iface} <-> {remote_ip}:{remote_port} "
-                    f"(local={local_port}, pid={pid})"
-                )
-                continue
-            print(
-                f"Bridge on {iface} has stale params {params}, restarting "
-                f"-> {remote_ip}:{remote_port} (local={local_port})..."
-            )
-            stale_pids.append(pid)
-        to_start.append((iface, remote_ip, remote_port, local_port))
-
-    if not need_vcan_setup and not to_start:
-        print("--- ETHCAN bridges already ready ---")
-        return
-
-    # ── 阶段 B：前置条件（仅在确实需要变更时）──────────────────────────
-    if not dry_run:
-        for remote_ip in sorted({ip for _, ip, _, _ in to_start}):
-            reachable, detail = ping_remote_ip(remote_ip, timeout_s=ping_timeout_s)
-            if not reachable:
-                raise LinkCheckError(
-                    f"remote ip {remote_ip} 不可达，无法启动 ETHCAN 桥接 ({detail})；"
-                    f"请检查板卡电源/网线/IP 配置"
-                )
-
-    # ── 阶段 C：施加变更（sudo 操作放最后，前面的检查失败即中止）────────
-    if need_vcan_setup:
-        try:
-            setup_vcan_interfaces(need_vcan_setup, dry_run=dry_run)
-        except subprocess.CalledProcessError as exc:
-            raise LinkCheckError(
-                f"vcan 接口创建失败（需要 sudo 免密权限）: {exc}"
-            ) from exc
-
-    if not to_start:
-        return
-
-    if not dry_run:
-        ensure_cannelloni_available(cannelloni_bin)
-        for pid in stale_pids:
-            stop_cannelloni_pid(pid)
-        for pid in stale_pids:
-            for _ in range(20):
-                if not _pid_alive(pid):
-                    break
-                time.sleep(0.05)
-        for iface, _, _remote_port, local_port in to_start:
-            available, detail = is_udp_port_available(local_port)
-            if not available:
-                raise LinkCheckError(
-                    f"本地 UDP 端口 {local_port} 被占用（{iface} 需要它）且未发现对应 "
-                    f"cannelloni 进程 ({detail})；请先 `ethcan_tool.py --shutdown` 排查"
-                )
-
-    pids = []
-    for iface, remote_ip, remote_port, local_port in to_start:
-        pid = start_cannelloni_instance(
-            iface=iface,
-            remote_ip=remote_ip,
-            local_port=local_port,
-            remote_port=remote_port,
-            timeout_us=timeout_us,
-            binary=cannelloni_bin,
-            sort_by_sequence=sort_by_sequence,
-            log_dir=log_dir,
-            dry_run=dry_run,
-        )
-        if pid:
-            pids.append(pid)
-
-    if not dry_run and pids:
-        time.sleep(0.3)
-        dead = [pid for pid in pids if not _pid_alive(pid)]
-        if dead:
-            raise LinkCheckError(
-                f"cannelloni 进程启动后立即退出 (pid={dead})；"
-                f"查看日志目录 {log_dir or 'stdout'} 定位原因"
-            )
-    print("--- ETHCAN bridge setup complete ---")
-
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
 
 
 def health_check_ethcan_environment(
@@ -551,7 +446,12 @@ def health_check_ethcan_environment(
         for ch in channels:
             iface = f"vcan{ch}"
             if interface_exists(iface):
-                print(f"PASS: {iface} 存在")
+                mtu = interface_mtu(iface)
+                if mtu == CANFD_MTU:
+                    print(f"PASS: {iface} 存在，CAN FD MTU={mtu}")
+                else:
+                    print(f"FAIL: {iface} MTU={mtu}，cannelloni CAN FD 要求 {CANFD_MTU}；重跑 --setup")
+                    checks_ok = False
             else:
                 print(f"FAIL: {iface} 不存在")
                 checks_ok = False
@@ -573,7 +473,8 @@ def health_check_ethcan_environment(
             for line in lines:
                 print(f"  - {line}")
         else:
-            print("INFO: 未检测到 cannelloni 进程")
+            print("FAIL: 未检测到 cannelloni 进程")
+            checks_ok = False
 
     print(f"--- health check {'PASS' if checks_ok else 'FAIL'} ---\n")
     return checks_ok
@@ -593,7 +494,7 @@ def discover_ethcan_environment(cannelloni_binary: str) -> None:
         print("\nNo vcan interfaces found.")
 
     result = subprocess.run(
-        ["pgrep", "-af", cannelloni_binary],
+        ["pgrep", "-ax", os.path.basename(cannelloni_binary)],
         check=False,
         capture_output=True,
         text=True,
@@ -626,13 +527,10 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="""
 示例:
   python ethcan_tool.py --discover
-  python ethcan_tool.py --ensure                          # 幂等搭桥（自动加载同款）
-  python ethcan_tool.py --ensure --channels 0 1 --remote-ip 192.168.100.11
-  python ethcan_tool.py --ensure --channels 6 --remote-ip 192.168.100.13  # bottom 板
   python ethcan_tool.py --setup
-  python ethcan_tool.py --setup --remote-ip 192.168.100.11 --timeout-us 20000
+  python ethcan_tool.py --ensure --remote-ip 192.168.150.150 --channels 0 --timeout-us 5000
   python ethcan_tool.py --setup --channels 0 1 --port-base 21000
-  python ethcan_tool.py --health-check --check-remote-ip --remote-ip 192.168.100.10
+  python ethcan_tool.py --health-check --check-remote-ip --remote-ip 192.168.150.150
   python ethcan_tool.py --shutdown
   python ethcan_tool.py --shutdown --bring-down-vcan --channels 0 1
         """,
@@ -640,8 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--discover", action="store_true", help="显示当前 vcan/cannelloni 状态")
     actions.add_argument("--setup", action="store_true", help="创建 vcan 并启动 cannelloni")
-    actions.add_argument("--ensure", action="store_true",
-                         help="幂等确保 vcan+cannelloni 就绪（自动加载用；只补缺失通道，不 killall）")
+    actions.add_argument("--ensure", action="store_true", help="幂等初始化；复用匹配桥接，冲突时报错")
     actions.add_argument("--shutdown", action="store_true", help="停止 cannelloni，可选关闭 vcan")
     actions.add_argument("--health-check", action="store_true", help="执行环境健康检查")
 
@@ -688,9 +585,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"ping 检测超时（秒，默认: {DEFAULT_PING_TIMEOUT_S}）",
     )
     parser.add_argument(
+        "--ready-wait-s",
+        type=float,
+        default=DEFAULT_READY_WAIT_S,
+        help=f"--ensure 等待 vcan 和板卡就绪的最长秒数（默认: {DEFAULT_READY_WAIT_S}）",
+    )
+    parser.add_argument(
         "--sort",
         action="store_true",
-        help="启动 cannelloni 时加 -S，按序列号排序 UDP 接收帧",
+        help="启动 cannelloni 时加 -s，按 CAN ID 排序帧",
     )
     parser.add_argument(
         "--bring-down-vcan",
@@ -758,6 +661,11 @@ def main() -> None:
             raise ValueError("--timeout-us 必须 > 0")
         if args.ping_timeout_s <= 0:
             raise ValueError("--ping-timeout-s 必须 > 0")
+        if not 0 <= args.ready_wait_s < float("inf"):
+            raise ValueError("--ready-wait-s 必须是非负有限数值")
+        if any(not 1 <= base + ch <= 65535
+               for base in (local_port_base, remote_port_base) for ch in channels):
+            raise ValueError("UDP ports must be in 1..65535")
 
         if args.discover:
             discover_ethcan_environment(args.cannelloni_bin)
@@ -783,61 +691,30 @@ def main() -> None:
             )
             sys.exit(EXIT_OK if checks_ok else EXIT_LINK_FAILURE)
 
-        if args.setup:
-            ensure_cannelloni_available(args.cannelloni_bin)
-            reachable, detail = ping_remote_ip(
-                args.remote_ip,
-                timeout_s=args.ping_timeout_s,
-                dry_run=args.dry_run,
-            )
-            if not reachable:
-                raise LinkCheckError(
-                    f"remote ip {args.remote_ip} 不可达，硬件设备检测失败 ({detail})"
+        if args.setup or args.ensure:
+            args.cannelloni_bin = resolve_cannelloni(args.cannelloni_bin)
+            if args.ensure:
+                wait_for_boot_ready(
+                    channels, args.remote_ip, args.ping_timeout_s,
+                    args.ready_wait_s, args.dry_run)
+            else:
+                reachable, detail = ping_remote_ip(
+                    args.remote_ip,
+                    timeout_s=args.ping_timeout_s,
+                    dry_run=args.dry_run,
                 )
+                if not reachable:
+                    raise LinkCheckError(
+                        f"remote ip {args.remote_ip} 不可达，硬件设备检测失败 ({detail})"
+                    )
             print(f"PASS: remote ip {args.remote_ip} 连通，继续启动 ETHCAN 桥接")
-            setup_vcan_interfaces(channels, dry_run=args.dry_run)
-            stop_existing_cannelloni(args.cannelloni_bin, dry_run=args.dry_run)
-            start_cannelloni_instances(
-                channels=channels,
-                remote_ip=args.remote_ip,
-                local_port_base=local_port_base,
-                remote_port_base=remote_port_base,
-                timeout_us=args.timeout_us,
-                binary=args.cannelloni_bin,
-                sort_by_sequence=args.sort,
-                log_dir=args.log_dir,
-                dry_run=args.dry_run,
-            )
-            return
-
-        if args.ensure:
-            remote_base = (
-                int(args.remote_port_base)
-                if args.remote_port_base is not None
-                else DEFAULT_PORT_BASE
-            )
-            local_base = (
-                int(args.local_port_base)
-                if args.local_port_base is not None
-                else DEFAULT_PORT_BASE
-            )
-            networks = {
-                ch: {
-                    "remote_ip": args.remote_ip,
-                    "remote_port": default_remote_port(ch, remote_base),
-                    "local_port": default_local_port(ch, local_base),
-                }
-                for ch in channels
-            }
-            ensure_ethcan_ready(
-                networks,
-                timeout_us=args.timeout_us,
-                cannelloni_bin=args.cannelloni_bin,
-                sort_by_sequence=args.sort,
-                log_dir=args.log_dir or DEFAULT_LOG_DIR,
-                ping_timeout_s=args.ping_timeout_s,
-                dry_run=args.dry_run,
-            )
+            with nullcontext() if args.dry_run else bridge_setup_lock():
+                for ch in channels:
+                    ensure_bridge(
+                        ch, args.remote_ip, local_port_base + ch, remote_port_base + ch,
+                        args.timeout_us, args.cannelloni_bin, args.sort,
+                        args.log_dir, args.dry_run,
+                    )
             return
 
         if args.shutdown:

@@ -327,19 +327,7 @@ Python ◀──_receive_can_data()── vcanX ◀──cannelloni(UDP)── H
 
 ### 前置条件
 
-仅适用于 **Linux / WSL**，需要 `cannelloni` 已安装且在 `$PATH`。
-
-**vcan + cannelloni 桥接默认由打开设备时自动搭建**：`init_can_device` 会幂等调用
-`tools/eth/ethcan_tool.py` 的 `ensure_ethcan_ready`（缺失的 vcan 接口自动创建/拉起，
-缺失的 cannelloni 桥接自动启动，已就绪的直接跳过），等价于自动执行下面这条命令，
-**通常无需再手工运行任何脚本**：
-
-```bash
-python3 tools/eth/ethcan_tool.py --ensure --channels 0 1 2 3 --remote-ip 192.168.100.11
-```
-
-要完全关闭自动搭桥（改由 systemd 等外部方式管理 cannelloni 时），设
-`ETHCAN_AUTO_SETUP=0`，或对 `init_can_device` 传 `auto_setup=False`，然后手工准备环境：
+仅适用于 **Linux / WSL**，需要 `cannelloni` 已安装且在 `$PATH`：
 
 ```bash
 cd tools/eth
@@ -362,13 +350,11 @@ cd tools/eth
 
 ### 初始化流程说明
 
-`init_can_device` 内部分三个阶段，确保硬件完成波特率切换后再打开 vcan 接口：
+`init_can_device` 内部分两个阶段，确保硬件完成波特率切换后再打开 vcan 接口：
 
-1. **阶段 0**（自动搭桥，`auto_setup=True` 时）：幂等调用 `ethcan_tool.ensure_ethcan_ready`
-   —— 补齐缺失的 vcan 接口与 cannelloni 桥接进程（已就绪的通道直接跳过）
-2. **阶段 1**：向所有请求通道依次发送 UDP 配置包（波特率生效）
-3. **等待 100 ms**：HPM 硬件重新配置 CAN 控制器
-4. **阶段 2**：逐一打开对应的 `vcanX` SocketCAN 接口
+1. **阶段 1**：向所有请求通道依次发送 UDP 配置包（波特率生效）
+2. **等待 100 ms**：HPM 硬件重新配置 CAN 控制器
+3. **阶段 2**：逐一打开对应的 `vcanX` SocketCAN 接口
 
 ### 最小调用（Python API）
 
