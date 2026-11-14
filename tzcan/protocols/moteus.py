@@ -356,7 +356,7 @@ class MoteusController(CANProtocolBase):
         return MoteusCommand(
             arbitration_id=arbitration_id,
             data=bytes(payload),
-            is_extended_id=arbitration_id > 0x7FF,
+            is_extended_id=True,
             is_fd=True,
             bitrate_switch=self.bitrate_switch,
         )
